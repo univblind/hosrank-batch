@@ -53,6 +53,10 @@ jobs:
       IS_SCHEDULED: ${{ github.event_name == 'schedule' || github.event.inputs.retry_attempt != '' }}
       ATTEMPT: ${{ github.event.inputs.retry_attempt || '1' }}
     steps:
+      - name: 시작 시각 기록 (비급여 단계가 5시간 제한 안에서 남은 시간만 쓰게)
+        # 2026-11-28: 앞 단계(병원 정보 수집)가 2시간 40분 걸린 날(11/25·11/28) 비급여가 늘 200분을 써서 5시간(300분)을 넘겼다 →
+        # 작업이 '취소됨'으로 끝나 화면 캐시 갱신·검색엔진 알림·실패 알림까지 건너뛰었다
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - name: 오늘 수집 여부 확인 (GitHub 정기 실행만)
         id: fresh
         # 2026-11-20: 병원체크 Vercel 예약 작업이 한국 시간 3시대에 이 수집을 '정기 실행 한 번'(retry_attempt=1)으로 바로 부른다.
@@ -139,7 +143,7 @@ jobs:
           INPUT_SIDO: ${{ github.event.inputs.sido }}
         run: |
           # pharmacy·nmchours·checkup·silson24 는 별도 스크립트(다음 단계들)라 여기서는 뺀다. 그것만 고르면 이 단계는 건너뛴다
-          PHASE=$(echo ",$INPUT_PHASE," | sed -e 's/,pharmacy,/,/g' -e 's/,nmchours,/,/g' -e 's/,checkup,/,/g' -e 's/,silson24,/,/g' -e 's/,carins,/,/g' -e 's/,holidays,/,/g' -e 's/,beds,/,/g' -e 's/,npayweb,/,/g' -e 's/,npayindex,/,/g' -e 's/,stations,/,/g' -e 's/^,*//' -e 's/,*$//')
+          PHASE=$(echo ",$INPUT_PHASE," | sed -e 's/,pharmacy,/,/g' -e 's/,nmchours,/,/g' -e 's/,checkup,/,/g' -e 's/,silson24,/,/g' -e 's/,carins,/,/g' -e 's/,holidays,/,/g' -e 's/,beds,/,/g' -e 's/,npayweb,/,/g' -e 's/,npayindex,/,/g' -e 's/,stations,/,/g' -e 's/,indexnow,/,/g' -e 's/,snapshot,/,/g' -e 's/^,*//' -e 's/,*$//')
           if [ -n "$INPUT_PHASE" ] && [ -z "$PHASE" ]; then echo "pharmacy·nmchours·checkup·silson24 만 실행"; exit 0; fi
           if [ -z "$PHASE" ]; then
             # 받는 날을 원천 갱신 주기에 맞춘다(2026-10-25, 공공데이터포털·법령 조사):
@@ -275,16 +279,25 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           NPAY_BOOST: ${{ github.event.inputs.npay_boost }}
         run: |
-          # 몰아서 받기(수동 실행 npay_boost=N): 남은 병원 전부를 동시 N곳으로 최대 280분. 첫 바퀴를 하루에 끝낼 때만 쓴다
-          if [ -n "$NPAY_BOOST" ]; then
-            npx tsx scripts/ingest-npay-web.ts --concurrency "$NPAY_BOOST" --limit 90000 --minutes 280
+          # 5시간(300분) 제한에서 지금까지 쓴 시간과 뒤 단계 몫(캐시 갱신·검색엔진 알림·커밋, 넉넉히 30분)을 뺀 만큼만 쓴다
+          LEFT=$(( 300 - ($(date +%s) - ${JOB_START:-$(date +%s)}) / 60 - 30 ))
+          cap() { if [ "$LEFT" -lt "$1" ]; then echo "$LEFT"; else echo "$1"; fi; }
+          if [ "$LEFT" -lt 10 ]; then
+            echo "- 병원별 비급여: 앞 단계가 오래 걸려 오늘은 건너뜀(남은 시간 ${LEFT}분). 내일 이어서 받습니다." >> "$INGEST_SUMMARY_FILE"
             exit 0
           fi
+          # 몰아서 받기(수동 실행 npay_boost=N): 남은 병원 전부를 동시 N곳으로 최대 280분. 첫 바퀴를 하루에 끝낼 때만 쓴다
+          if [ -n "$NPAY_BOOST" ]; then
+            npx tsx scripts/ingest-npay-web.ts --concurrency "$NPAY_BOOST" --limit 90000 --minutes "$(cap 280)"
+            exit 0
+          fi
+          MIN=$(cap 200)
+          if [ "$MIN" -lt 200 ]; then echo "- 병원별 비급여: 앞 단계가 오래 걸려 오늘은 ${MIN}분만 받음(평소 200분). 남은 곳은 내일 이어서 받습니다." >> "$INGEST_SUMMARY_FILE"; fi
           # 병원 하나에 한 번씩, 한 번에 하나씩 천천히 받는다(심평원 서버 부담 최소화, 초당 1~2건). 처음 한 바퀴(약 8만 곳)는 하루 1만 2천 곳씩 약 1주,
           # 그 뒤로는 14일(2주)에 한 바퀴(하루 약 5,700곳, 약 1시간 반 — 2026-11-05 두 달에서 줄임).
           # 급하면 scripts/ingest-npay-web.ts --ids 로 그 병원만 바로 받는다. 200분이 지나면 받은 곳까지만 저장하고 다음 날 이어서 받는다
           # 범위로 보이는 항목이 있는 병원은 구분별 금액(예: 3000타·5000타)도 이어서 받는다(2026-10-25부터, 하루 약 40분 더 걸려 150→200분)
-          npx tsx scripts/ingest-npay-web.ts --minutes 200
+          npx tsx scripts/ingest-npay-web.ts --minutes "$MIN"
       - name: 비급여 항목 목록 갱신 (매월 1일 · 심평원 업데이트를 다 따라잡은 날)
         id: npayindex
         # 검색('이름으로 찾기')·항목별 가격 페이지가 쓰는 항목 목록(src/data/npay-index.json)과 드문 항목의 병원별 가격(npay-rare-hospitals.json)을
@@ -530,7 +543,8 @@ jobs:
       - name: 실패 알림 (이 저장소에 이슈 → 저장소 주인 메일)
         # 어느 단계든 실패하면(공공데이터포털 연결 실패는 새 서버로 다시 실행하므로 빼고) 이슈를 연다. 이미 열린 알림이 있으면 댓글만 단다.
         # 사람이 매일 실행 화면을 보지 않아도 고장을 바로 알게(2026-10-27 요청 — 사람 손 없이 운영, 고장 나면 알림)
-        if: ${{ failure() && steps.connect.outputs.ok == '1' }}
+        # 5시간 제한에 걸려 '취소됨'으로 끝난 날도 알린다(2026-11-28: 취소는 failure() 가 아니라 알림 없이 지나갔다)
+        if: ${{ (failure() || cancelled()) && steps.connect.outputs.ok == '1' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
